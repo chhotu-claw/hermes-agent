@@ -45,7 +45,10 @@ import logging
 import os
 import re
 import asyncio
-from typing import List, Dict, Any, Optional
+from pathlib import Path
+from typing import Iterable, List, Dict, Any, Optional
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 import httpx
 from firecrawl import Firecrawl
 from agent.auxiliary_client import (
@@ -88,7 +91,7 @@ def _get_backend() -> str:
     keys manually without running setup.
     """
     configured = (_load_web_config().get("backend") or "").lower().strip()
-    if configured in ("parallel", "firecrawl", "tavily", "exa"):
+    if configured in ("codex", "parallel", "firecrawl", "tavily", "exa"):
         return configured
 
     # Fallback for manual / legacy config — pick the highest-priority
@@ -107,8 +110,42 @@ def _get_backend() -> str:
     return "firecrawl"  # default (backward compat)
 
 
+def _codex_auth_path() -> Path:
+    """Return the Codex OAuth auth file path used for hosted web search."""
+    return Path(os.environ.get("CODEX_AUTH_PATH", "~/.codex/auth.json")).expanduser()
+
+
+def _load_codex_web_search_creds() -> tuple[str, Optional[str]]:
+    """Load Codex OAuth credentials without ever logging token contents."""
+    token = os.environ.get("OPENAI_OAUTH_TOKEN") or os.environ.get("CODEX_OAUTH_TOKEN")
+    account_id = os.environ.get("CHATGPT_ACCOUNT_ID")
+    if token:
+        return token, account_id
+
+    auth_path = _codex_auth_path()
+    if not auth_path.exists():
+        raise RuntimeError(f"Codex auth file not found: {auth_path}")
+
+    data = json.loads(auth_path.read_text())
+    tokens = data.get("tokens") or {}
+    token = tokens.get("access_token") or data.get("access_token")
+    account_id = account_id or tokens.get("account_id") or data.get("account_id")
+    if not token:
+        raise RuntimeError(f"No access token found in {auth_path}")
+    return token, account_id
+
+
+def _has_codex_web_search_auth() -> bool:
+    """Return True when Codex hosted web search credentials are present."""
+    if _has_env("OPENAI_OAUTH_TOKEN") or _has_env("CODEX_OAUTH_TOKEN"):
+        return True
+    return _codex_auth_path().exists()
+
+
 def _is_backend_available(backend: str) -> bool:
     """Return True when the selected backend is currently usable."""
+    if backend == "codex":
+        return _has_codex_web_search_auth()
     if backend == "exa":
         return _has_env("EXA_API_KEY")
     if backend == "parallel":
@@ -184,6 +221,10 @@ def _firecrawl_backend_help_suffix() -> str:
 def _web_requires_env() -> list[str]:
     """Return tool metadata env vars for the currently enabled web backends."""
     requires = [
+        "CODEX_AUTH_PATH",
+        "OPENAI_OAUTH_TOKEN",
+        "CODEX_OAUTH_TOKEN",
+        "CHATGPT_ACCOUNT_ID",
         "EXA_API_KEY",
         "PARALLEL_API_KEY",
         "TAVILY_API_KEY",
@@ -989,6 +1030,192 @@ def _parallel_search(query: str, limit: int = 5) -> dict:
     return {"success": True, "data": {"web": web_results}}
 
 
+def _safe_codex_error(exc: BaseException) -> str:
+    """Return a credential-safe Codex backend error string."""
+    text = str(exc)
+    for marker in ("Bearer ", "access_token", "refresh_token"):
+        if marker in text:
+            return exc.__class__.__name__
+    return text
+
+
+def _extract_codex_annotations(obj: Any) -> List[Dict[str, Any]]:
+    """Extract URL citations/annotations from Codex Responses streaming events."""
+    found: List[Dict[str, Any]] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            annotations = value.get("annotations")
+            if isinstance(annotations, list):
+                for annotation in annotations:
+                    if isinstance(annotation, dict):
+                        url = annotation.get("url") or annotation.get("uri")
+                        title = annotation.get("title") or annotation.get("text") or annotation.get("source")
+                        if url:
+                            found.append({"url": url, "title": title})
+            if value.get("type") in {"url_citation", "citation"} and (value.get("url") or value.get("uri")):
+                found.append({
+                    "url": value.get("url") or value.get("uri"),
+                    "title": value.get("title") or value.get("text"),
+                })
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(obj)
+
+    deduped: List[Dict[str, Any]] = []
+    seen = set()
+    for item in found:
+        key = item.get("url")
+        if key and key not in seen:
+            seen.add(key)
+            deduped.append(item)
+    return deduped
+
+
+def _parse_codex_web_search_sse(lines: Iterable[bytes]) -> Dict[str, Any]:
+    """Parse streaming Codex Responses SSE output for answer/search metadata."""
+    answer_parts: List[str] = []
+    events: List[str] = []
+    search_actions: List[Dict[str, Any]] = []
+    citations: List[Dict[str, Any]] = []
+    final_response_present = False
+
+    for raw_line in lines:
+        line = raw_line.decode("utf-8", errors="ignore").strip()
+        if not line.startswith("data: "):
+            continue
+        payload = line[6:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            event = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+
+        event_type = event.get("type")
+        if event_type:
+            events.append(event_type)
+
+        if event_type == "response.output_text.delta" and isinstance(event.get("delta"), str):
+            answer_parts.append(event["delta"])
+
+        if event_type in {"response.output_item.added", "response.output_item.done"}:
+            item = event.get("item") or {}
+            if isinstance(item, dict) and item.get("type") == "web_search_call":
+                action = item.get("action")
+                search_actions.append(action if isinstance(action, dict) else {
+                    k: v for k, v in item.items() if k not in {"id", "type"}
+                })
+
+        if event_type == "response.completed":
+            final_response_present = True
+            response = event.get("response")
+            if isinstance(response, dict):
+                citations.extend(_extract_codex_annotations(response))
+
+        citations.extend(_extract_codex_annotations(event))
+
+    compact_events: List[str] = []
+    for event_type in events:
+        if not compact_events or compact_events[-1] != event_type:
+            compact_events.append(event_type)
+
+    deduped_citations: List[Dict[str, Any]] = []
+    seen_citations = set()
+    for citation in citations:
+        url = citation.get("url")
+        if url and url not in seen_citations:
+            seen_citations.add(url)
+            deduped_citations.append(citation)
+
+    return {
+        "answer": "".join(answer_parts).strip(),
+        "events": compact_events,
+        "search_actions": search_actions,
+        "citations": deduped_citations,
+        "final_response_present": final_response_present,
+    }
+
+
+def _codex_hosted_web_search(query: str, limit: int = 5) -> Dict[str, Any]:
+    """Search using ChatGPT/Codex OAuth hosted web_search."""
+    token, account_id = _load_codex_web_search_creds()
+    web_config = _load_web_config()
+    base_url = os.environ.get("HERMES_CODEX_BASE_URL", "https://chatgpt.com/backend-api/codex").rstrip("/")
+    model = (
+        os.environ.get("HERMES_CODEX_WEB_SEARCH_MODEL")
+        or web_config.get("codex_model")
+        or "gpt-5.5"
+    )
+    context_size = (
+        os.environ.get("HERMES_CODEX_WEB_SEARCH_CONTEXT")
+        or web_config.get("codex_context_size")
+        or "low"
+    )
+    if context_size not in {"low", "medium", "high"}:
+        context_size = "low"
+    timeout = int(os.environ.get("HERMES_CODEX_WEB_SEARCH_TIMEOUT") or web_config.get("codex_timeout") or 90)
+    country = os.environ.get("HERMES_CODEX_WEB_SEARCH_COUNTRY") or web_config.get("codex_country")
+
+    web_tool: Dict[str, Any] = {"type": "web_search", "search_context_size": context_size}
+    if country:
+        web_tool["user_location"] = {"type": "approximate", "country": country}
+
+    payload = {
+        "model": model,
+        "input": [{"role": "user", "content": query}],
+        "instructions": "Use hosted web search when helpful. Answer accurately and cite source URLs when available.",
+        "tools": [web_tool],
+        "tool_choice": "auto",
+        "stream": True,
+        "store": False,
+    }
+    headers = {
+        "content-type": "application/json",
+        "authorization": f"Bearer {token}",
+        "accept": "text/event-stream",
+    }
+    if account_id:
+        headers["ChatGPT-Account-Id"] = account_id
+
+    request = Request(
+        f"{base_url}/responses",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urlopen(request, timeout=timeout) as response:
+        parsed = _parse_codex_web_search_sse(response)
+
+    answer = parsed.get("answer", "")
+    citations = parsed.get("citations", [])
+    web_results = [
+        {
+            "title": citation.get("title") or citation.get("url") or "Source",
+            "url": citation.get("url", ""),
+            "description": "Source cited by Codex hosted web search answer.",
+            "position": index,
+        }
+        for index, citation in enumerate(citations[:limit], start=1)
+    ]
+    return {
+        "success": bool(answer),
+        "backend": "chatgpt-codex-hosted-web-search",
+        "model": model,
+        "context_size": context_size,
+        "answer": answer,
+        "data": {"web": web_results},
+        "search_actions": parsed.get("search_actions", []),
+        "events": parsed.get("events", []),
+        "citations": citations,
+        "final_response_present": parsed.get("final_response_present", False),
+    }
+
+
 async def _parallel_extract(urls: List[str]) -> List[Dict[str, Any]]:
     """Extract content from URLs using the Parallel async SDK.
 
@@ -1082,8 +1309,32 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         if is_interrupted():
             return tool_error("Interrupted", success=False)
 
-        # Dispatch to the configured backend
+        # Dispatch to the configured backend. Codex hosted web search is the
+        # preferred first stop when configured; fall back to traditional search
+        # providers if the private Codex backend/auth path is unavailable.
         backend = _get_backend()
+        if backend == "codex":
+            try:
+                response_data = _codex_hosted_web_search(query, limit)
+                if response_data.get("success"):
+                    debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
+                    result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
+                    debug_call_data["final_response_size"] = len(result_json)
+                    _debug.log_call("web_search_tool", debug_call_data)
+                    _debug.save()
+                    return result_json
+                raise RuntimeError("Codex hosted web search returned no answer")
+            except (HTTPError, URLError, TimeoutError, RuntimeError, json.JSONDecodeError) as exc:
+                codex_error = _safe_codex_error(exc)
+                logger.info("Codex hosted web search unavailable; trying fallback backend: %s", codex_error)
+                fallback_backend = next(
+                    (candidate for candidate in ("firecrawl", "parallel", "tavily", "exa") if _is_backend_available(candidate)),
+                    None,
+                )
+                if not fallback_backend:
+                    raise RuntimeError(f"Codex hosted web search failed and no fallback web backend is configured: {codex_error}")
+                backend = fallback_backend
+
         if backend == "parallel":
             response_data = _parallel_search(query, limit)
             debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
@@ -1922,6 +2173,10 @@ def check_firecrawl_api_key() -> bool:
 def check_web_api_key() -> bool:
     """Check whether the configured web backend is available."""
     configured = _load_web_config().get("backend", "").lower().strip()
+    if configured == "codex":
+        return _is_backend_available("codex") or any(
+            _is_backend_available(backend) for backend in ("exa", "parallel", "firecrawl", "tavily")
+        )
     if configured in ("exa", "parallel", "firecrawl", "tavily"):
         return _is_backend_available(configured)
     return any(_is_backend_available(backend) for backend in ("exa", "parallel", "firecrawl", "tavily"))
@@ -2047,7 +2302,7 @@ from tools.registry import registry, tool_error
 
 WEB_SEARCH_SCHEMA = {
     "name": "web_search",
-    "description": "Search the web for information on any topic. Returns up to 5 relevant results with titles, URLs, and descriptions.",
+    "description": "Search the web for current information. When configured with the Codex backend, this is the preferred OpenAI/ChatGPT hosted web search path using existing Codex OAuth credentials and only falls back to other web providers if Codex search is unavailable. Returns an answer plus source metadata when supported; otherwise returns up to 5 relevant results with titles, URLs, and descriptions.",
     "parameters": {
         "type": "object",
         "properties": {

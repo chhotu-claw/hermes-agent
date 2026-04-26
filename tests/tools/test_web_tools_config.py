@@ -259,6 +259,10 @@ class TestBackendSelection:
         "TOOL_GATEWAY_SCHEME",
         "TOOL_GATEWAY_USER_TOKEN",
         "TAVILY_API_KEY",
+        "CODEX_AUTH_PATH",
+        "OPENAI_OAUTH_TOKEN",
+        "CODEX_OAUTH_TOKEN",
+        "CHATGPT_ACCOUNT_ID",
     )
 
     def setup_method(self):
@@ -451,6 +455,45 @@ class TestParallelClientConfig:
 class TestWebSearchErrorHandling:
     """Test suite for web_search_tool() error responses."""
 
+    def test_codex_backend_returns_hosted_search_answer(self):
+        import tools.web_tools
+
+        hosted_response = {
+            "success": True,
+            "backend": "chatgpt-codex-hosted-web-search",
+            "answer": "Python 3.14.4 is current.",
+            "data": {"web": [{"title": "Python", "url": "https://python.org", "description": "", "position": 1}]},
+        }
+
+        with patch("tools.web_tools._get_backend", return_value="codex"), \
+             patch("tools.web_tools._codex_hosted_web_search", return_value=hosted_response), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch.object(tools.web_tools._debug, "log_call"), \
+             patch.object(tools.web_tools._debug, "save"):
+            result = json.loads(tools.web_tools.web_search_tool("latest python", limit=3))
+
+        assert result["backend"] == "chatgpt-codex-hosted-web-search"
+        assert result["answer"] == "Python 3.14.4 is current."
+
+    def test_codex_backend_falls_back_when_unavailable(self):
+        import tools.web_tools
+
+        firecrawl_client = MagicMock()
+        firecrawl_client.search.return_value = {"success": True, "data": {"web": []}}
+
+        with patch("tools.web_tools._get_backend", return_value="codex"), \
+             patch("tools.web_tools._codex_hosted_web_search", side_effect=RuntimeError("expired")), \
+             patch("tools.web_tools._is_backend_available", side_effect=lambda backend: backend == "firecrawl"), \
+             patch("tools.web_tools._get_firecrawl_client", return_value=firecrawl_client), \
+             patch("tools.web_tools._extract_web_search_results", return_value=[]), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch.object(tools.web_tools._debug, "log_call"), \
+             patch.object(tools.web_tools._debug, "save"):
+            result = json.loads(tools.web_tools.web_search_tool("latest python", limit=3))
+
+        assert result == {"success": True, "data": {"web": []}}
+        firecrawl_client.search.assert_called_once_with(query="latest python", limit=3)
+
     def test_search_error_response_does_not_expose_diagnostics(self):
         import tools.web_tools
 
@@ -489,6 +532,10 @@ class TestCheckWebApiKey:
         "TOOL_GATEWAY_SCHEME",
         "TOOL_GATEWAY_USER_TOKEN",
         "TAVILY_API_KEY",
+        "CODEX_AUTH_PATH",
+        "OPENAI_OAUTH_TOKEN",
+        "CODEX_OAUTH_TOKEN",
+        "CHATGPT_ACCOUNT_ID",
     )
 
     def setup_method(self):
@@ -535,6 +582,18 @@ class TestCheckWebApiKey:
     def test_no_keys_returns_false(self):
         from tools.web_tools import check_web_api_key
         assert check_web_api_key() is False
+
+    def test_configured_codex_backend_accepts_codex_auth(self):
+        with patch("tools.web_tools._load_web_config", return_value={"backend": "codex"}), \
+             patch.dict(os.environ, {"CODEX_OAUTH_TOKEN": "test-token"}):
+            from tools.web_tools import check_web_api_key
+            assert check_web_api_key() is True
+
+    def test_configured_codex_backend_accepts_fallback_backend(self):
+        with patch("tools.web_tools._load_web_config", return_value={"backend": "codex"}), \
+             patch.dict(os.environ, {"FIRECRAWL_API_KEY": "fc-test"}):
+            from tools.web_tools import check_web_api_key
+            assert check_web_api_key() is True
 
     def test_both_keys_returns_true(self):
         with patch.dict(os.environ, {
